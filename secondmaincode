@@ -1,0 +1,114 @@
+import pandas as pd
+import numpy as np
+import lightgbm as lgb  # Changed from xgboost
+from sklearn.preprocessing import LabelEncoder
+
+
+# 1. SETUP & DATA LOADING
+
+print("Loading datasets...")
+interactions = pd.read_csv('interactions.csv')
+train = pd.read_csv('train.csv')
+test = pd.read_csv('test.csv')
+
+# Ensure dates are parsed correctly (DD-MM-YYYY)
+interactions['service_date'] = pd.to_datetime(interactions['service_date'], format='%d-%m-%Y')
+train['service_date'] = pd.to_datetime(train['service_date'], format='%d-%m-%Y')
+test['service_date'] = pd.to_datetime(test['service_date'], format='%d-%m-%Y')
+
+ 
+# 2. TRANSFER LEARNING (FEATURE ENRICHMENT)
+print("Extracting Hub Metadata from Interactions file...")
+
+# Extract unique attributes for Origin Hubs
+origin_meta = interactions[['origin_hub_id', 'origin_region', 'origin_hub_tier']].drop_duplicates()
+origin_meta.columns = ['origin_hub_id', 'origin_region', 'origin_tier']
+
+# Extract unique attributes for Destination Hubs
+dest_meta = interactions[['destination_hub_id', 'destination_region', 'destination_hub_tier']].drop_duplicates()
+dest_meta.columns = ['destination_hub_id', 'dest_region', 'dest_tier']
+
+# Helper function to merge metadata
+def enrich_data(df):
+    df = df.merge(origin_meta, on='origin_hub_id', how='left')
+    df = df.merge(dest_meta, on='destination_hub_id', how='left')
+    df = df.fillna('Unknown')
+    return df
+
+train_enriched = enrich_data(train)
+test_enriched = enrich_data(test)
+
+print(f"Train shape after enrichment: {train_enriched.shape}")
+print(f"Test shape after enrichment:  {test_enriched.shape}")
+
+
+# 3. FEATURE ENGINEERING (TIME SERIES)
+def create_features(df):
+    df = df.copy()
+    df['day'] = df['service_date'].dt.day
+    df['month'] = df['service_date'].dt.month
+    df['year'] = df['service_date'].dt.year
+    df['dayofweek'] = df['service_date'].dt.dayofweek
+    df['is_weekend'] = (df['service_date'].dt.dayofweek >= 5).astype(int)
+    df['quarter'] = df['service_date'].dt.quarter
+    return df
+
+train_final = create_features(train_enriched)
+test_final = create_features(test_enriched)
+
+# 4. ENCODING CATEGORICAL DATA
+cat_cols = ['origin_region', 'origin_tier', 'dest_region', 'dest_tier']
+
+for col in cat_cols:
+    le = LabelEncoder()
+    combined_data = pd.concat([train_final[col], test_final[col]]).astype(str)
+    le.fit(combined_data)
+    train_final[col] = le.transform(train_final[col].astype(str))
+    test_final[col] = le.transform(test_final[col].astype(str))
+
+# 5. MODEL TRAINING (LightGBM)
+features = [
+    'origin_hub_id', 'destination_hub_id',
+    'origin_region', 'origin_tier',
+    'dest_region', 'dest_tier',
+    'day', 'month', 'year', 'dayofweek', 'is_weekend', 'quarter'
+]
+target = 'final_service_units'
+
+X = train_final[features]
+y = train_final[target]
+X_test = test_final[features]
+
+print(f"Training LightGBM Model on {len(X)} records...")
+
+# Replaced XGBRegressor with LGBMRegressor
+model = lgb.LGBMRegressor(
+    n_estimators=1000,
+    learning_rate=0.05,
+    max_depth=7,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    objective='regression',  
+    n_jobs=-1,
+    random_state=42,
+    verbose=-1  
+
+)
+
+model.fit(X, y)
+
+# 6. PREDICTION & SUBMISSION
+print("Generating predictions for Test file...")
+predictions = model.predict(X_test)
+
+predictions = np.maximum(predictions, 0)
+
+submission = pd.DataFrame({
+    'service_key': test_final['service_key'],
+    'final_service_units': predictions
+})
+
+output_filename = 'final_submission_lgbm.csv'
+submission.to_csv(output_filename, index=False)
+print(f"Success! Submission file saved as '{output_filename}'")
+print(submission.head())
